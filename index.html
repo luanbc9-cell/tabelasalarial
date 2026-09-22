@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Tabela Salarial Online</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, onSnapshot, collection, query, setDoc, addDoc, getDoc, getDocs, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // Global variables from the environment
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+    if (!firebaseConfig) {
+      console.error("Firebase config is missing. App cannot function without it.");
+    }
+
+    const app = firebaseConfig ? initializeApp(firebaseConfig) : null;
+    const db = app ? getFirestore(app) : null;
+    const auth = app ? getAuth(app) : null;
+
+    let userId = null;
+    let isAuthReady = false;
+
+    // Listen for auth state changes
+    if (auth) {
+      onAuthStateChanged(auth, async (user) => {
+        if (user) {
+          userId = user.uid;
+          isAuthReady = true;
+          document.getElementById('userIdDisplay').textContent = userId;
+          console.log("User authenticated:", userId);
+          // Load data after authentication
+          loadInitialData();
+        } else {
+          console.log("No user signed in. Signing in anonymously...");
+          userId = null;
+          isAuthReady = true;
+          await signInAnonymously(auth);
+        }
+      });
+      // Sign in with custom token if available
+      if (initialAuthToken) {
+        signInWithCustomToken(auth, initialAuthToken).catch((error) => {
+          console.error("Error signing in with custom token:", error);
+          signInAnonymously(auth);
+        });
+      } else {
+        signInAnonymously(auth);
+      }
+    }
+    
+    // Global access to Firestore and Auth
+    window.firebase = {
+      db, auth, appId, userId: () => userId,
+      onSnapshot, collection, doc, setDoc, addDoc, deleteDoc
+    };
+
+    // Global access to XLSX library
+    window.XLSX = {
+        utils: {
+            json_to_sheet: (data) => {
+                const ws = XLSX.utils.json_to_sheet(data);
+                return ws;
+            },
+            book_new: () => XLSX.utils.book_new(),
+            book_append_sheet: (wb, ws, sheetName) => XLSX.utils.book_append_sheet(wb, ws, sheetName),
+        },
+        writeFile: (wb, fileName) => XLSX.writeFile(wb, fileName)
+    };
+  </script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+    }
+    .input-table-cell input {
+        width: 100%;
+        padding: 0.5rem;
+        border: 1px solid #d1d5db;
+        border-radius: 0.375rem;
+        background-color: #f9fafb;
+    }
+    .output-table-cell {
+        padding: 0.75rem;
+        text-align: center;
+        background-color: #f3f4f6;
+    }
+    .diff-table-cell {
+        padding: 0.75rem;
+        text-align: center;
+        background-color: #d1fae5; /* Light green background */
+        font-weight: bold;
+        color: #065f46; /* Dark green text */
+    }
+    .comparison-container {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        align-items: center;
+        gap: 0.25rem;
+    }
+    .value-new {
+        font-weight: 600;
+        color: #1f2937;
+    }
+    .value-old {
+        font-size: 0.75rem;
+        color: #6b7280;
+    }
+    /* Classe para a coluna fixa */
+    .sticky-column {
+        position: sticky;
+        left: 0;
+        z-index: 10;
+        background-color: #f3f4f6;
+        border-right: 1px solid #d1d5db;
+    }
+    /* Estilo para a célula fixa no cabeçalho */
+    .sticky-column-header {
+        position: sticky;
+        left: 0;
+        z-index: 11; /* Z-index maior para ficar acima das células fixas */
+        background-color: #2b6cb0; /* Cor do cabeçalho */
+        color: white;
+    }
+  </style>
+</head>
+<body class="bg-gray-100 flex items-center justify-center min-h-screen p-4">
+
+  <div class="bg-white shadow-xl rounded-2xl p-6 md:p-8 max-w-5xl w-full">
+
+    <h1 class="text-3xl font-bold text-center text-gray-800 mb-2">📊 Tabela Salarial</h1>
+    <p class="text-sm text-center text-gray-500 mb-6">Seu assistente de RH em tempo real.</p>
+    <div class="text-xs text-center text-gray-400 mb-4 break-words">ID do Usuário: <span id="userIdDisplay">Carregando...</span></div>
+
+    <!-- Custom Alert Modal -->
+    <div id="customAlert" class="fixed inset-0 bg-gray-600 bg-opacity-50 hidden items-center justify-center z-50">
+        <div class="bg-white p-6 rounded-xl shadow-lg w-11/12 md:w-1/3 text-center">
+            <p id="alertMessage" class="text-lg font-semibold text-gray-800 mb-4"></p>
+            <button onclick="closeAlert()" class="bg-blue-500 text-white px-6 py-2 rounded-full hover:bg-blue-600 transition-colors">OK</button>
+        </div>
+    </div>
+
+    <!-- Confirmation Modal for Deletion -->
+    <div id="confirmModal" class="fixed inset-0 bg-gray-600 bg-opacity-50 hidden items-center justify-center z-50">
+        <div class="bg-white p-6 rounded-xl shadow-lg w-11/12 md:w-1/3 text-center">
+            <p id="confirmMessage" class="text-lg font-semibold text-gray-800 mb-6"></p>
+            <div class="flex justify-center gap-4">
+                <button onclick="removerFuncionarioSelecionado()" class="bg-red-500 text-white px-6 py-2 rounded-full hover:bg-red-600 transition-colors">Confirmar</button>
+                <button onclick="fecharConfirmModal()" class="bg-gray-300 text-gray-800 px-6 py-2 rounded-full hover:bg-gray-400 transition-colors">Cancelar</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="mb-4">
+      <label for="inflacao" class="block text-sm font-semibold text-gray-700 mb-1">Inflação do Ano (%)</label>
+      <input type="number" id="inflacao" value="0" step="0.01" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 transition-shadow">
+    </div>
+
+    <h2 class="text-xl font-bold text-gray-800 mb-3">Tabela Salarial Base</h2>
+    <div class="overflow-x-auto rounded-lg shadow-sm mb-6">
+      <table id="tabelaBase" class="w-full min-w-max bg-white">
+        <thead>
+          <tr class="bg-blue-600 text-white text-left text-sm">
+            <th class="p-3 rounded-tl-lg sticky-column-header">Grau</th>
+            <th class="p-3">Step 0</th><th class="p-3">Step 1</th><th class="p-3">Step 2</th><th class="p-3">Step 3</th>
+            <th class="p-3">Step 4</th><th class="p-3">Step 5</th><th class="p-3">Step 6</th><th class="p-3">Step 7</th>
+            <th class="p-3">Step 8</th><th class="p-3">Step 9</th><th class="p-3">Step 10</th><th class="p-3">Step 11</th><th class="p-3 rounded-tr-lg">Step 12</th>
+          </tr>
+        </thead>
+        <tbody>
+          <!-- AF Rows -->
+          <tr data-grau="AF" class="border-b">
+            <td class="p-3 font-semibold text-gray-800 sticky-column">AF Base</td>
+            <td class="input-table-cell"><input type="number" value="13.92" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="16.16" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="18.33" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="19.68" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="21.67" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="23.71" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="26.14" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="28.12" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="30.16" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="32.21" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="32.84" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td>
+            <td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td>
+          </tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">AF Atual</td><td id="af-updated-0" class="output-table-cell"></td><td id="af-updated-1" class="output-table-cell"></td><td id="af-updated-2" class="output-table-cell"></td><td id="af-updated-3" class="output-table-cell"></td><td id="af-updated-4" class="output-table-cell"></td><td id="af-updated-5" class="output-table-cell"></td><td id="af-updated-6" class="output-table-cell"></td><td id="af-updated-7" class="output-table-cell"></td><td id="af-updated-8" class="output-table-cell"></td><td id="af-updated-9" class="output-table-cell"></td><td id="af-updated-10" class="output-table-cell"></td><td id="af-updated-11" class="output-table-cell"></td><td id="af-updated-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento (R$)</td><td id="af-diff-0" class="diff-table-cell"></td><td id="af-diff-1" class="diff-table-cell"></td><td id="af-diff-2" class="diff-table-cell"></td><td id="af-diff-3" class="diff-table-cell"></td><td id="af-diff-4" class="diff-table-cell"></td><td id="af-diff-5" class="diff-table-cell"></td><td id="af-diff-6" class="diff-table-cell"></td><td id="af-diff-7" class="diff-table-cell"></td><td id="af-diff-8" class="diff-table-cell"></td><td id="af-diff-9" class="diff-table-cell"></td><td id="af-diff-10" class="diff-table-cell"></td><td id="af-diff-11" class="diff-table-cell"></td><td id="af-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">AF Mensal</td><td id="af-monthly-0" class="output-table-cell"></td><td id="af-monthly-1" class="output-table-cell"></td><td id="af-monthly-2" class="output-table-cell"></td><td id="af-monthly-3" class="output-table-cell"></td><td id="af-monthly-4" class="output-table-cell"></td><td id="af-monthly-5" class="output-table-cell"></td><td id="af-monthly-6" class="output-table-cell"></td><td id="af-monthly-7" class="output-table-cell"></td><td id="af-monthly-8" class="output-table-cell"></td><td id="af-monthly-9" class="output-table-cell"></td><td id="af-monthly-10" class="output-table-cell"></td><td id="af-monthly-11" class="output-table-cell"></td><td id="af-monthly-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento Mensal (R$)</td><td id="af-monthly-diff-0" class="diff-table-cell"></td><td id="af-monthly-diff-1" class="diff-table-cell"></td><td id="af-monthly-diff-2" class="diff-table-cell"></td><td id="af-monthly-diff-3" class="diff-table-cell"></td><td id="af-monthly-diff-4" class="diff-table-cell"></td><td id="af-monthly-diff-5" class="diff-table-cell"></td><td id="af-monthly-diff-6" class="diff-table-cell"></td><td id="af-monthly-diff-7" class="diff-table-cell"></td><td id="af-monthly-diff-8" class="diff-table-cell"></td><td id="af-monthly-diff-9" class="diff-table-cell"></td><td id="af-monthly-diff-10" class="diff-table-cell"></td><td id="af-monthly-diff-11" class="diff-table-cell"></td><td id="af-monthly-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">AF 45%/55%</td><td id="af-percentage-0" class="output-table-cell"></td><td id="af-percentage-1" class="output-table-cell"></td><td id="af-percentage-2" class="output-table-cell"></td><td id="af-percentage-3" class="output-table-cell"></td><td id="af-percentage-4" class="output-table-cell"></td><td id="af-percentage-5" class="output-table-cell"></td><td id="af-percentage-6" class="output-table-cell"></td><td id="af-percentage-7" class="output-table-cell"></td><td id="af-percentage-8" class="output-table-cell"></td><td id="af-percentage-9" class="output-table-cell"></td><td id="af-percentage-10" class="output-table-cell"></td><td id="af-percentage-11" class="output-table-cell"></td><td id="af-percentage-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento 45%/55% (R$)</td><td id="af-percentage-diff-0" class="diff-table-cell"></td><td id="af-percentage-diff-1" class="diff-table-cell"></td><td id="af-percentage-diff-2" class="diff-table-cell"></td><td id="af-percentage-diff-3" class="diff-table-cell"></td><td id="af-percentage-diff-4" class="diff-table-cell"></td><td id="af-percentage-diff-5" class="diff-table-cell"></td><td id="af-percentage-diff-6" class="diff-table-cell"></td><td id="af-percentage-diff-7" class="diff-table-cell"></td><td id="af-percentage-diff-8" class="diff-table-cell"></td><td id="af-percentage-diff-9" class="diff-table-cell"></td><td id="af-percentage-diff-10" class="diff-table-cell"></td><td id="af-percentage-diff-11" class="diff-table-cell"></td><td id="af-percentage-diff-12" class="diff-table-cell"></td></tr>
+          <!-- BF Rows -->
+          <tr data-grau="BF" class="border-b">
+            <td class="p-3 font-semibold text-gray-800 sticky-column">BF Base</td>
+            <td class="input-table-cell"><input type="number" value="16.57" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="17.19" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="19.46" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="22.61" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="24.85" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="27.36" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="30.16" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="32.21" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="34.48" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="36.84" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="37.52" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td>
+          </tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">BF Atual</td><td id="bf-updated-0" class="output-table-cell"></td><td id="bf-updated-1" class="output-table-cell"></td><td id="bf-updated-2" class="output-table-cell"></td><td id="bf-updated-3" class="output-table-cell"></td><td id="bf-updated-4" class="output-table-cell"></td><td id="bf-updated-5" class="output-table-cell"></td><td id="bf-updated-6" class="output-table-cell"></td><td id="bf-updated-7" class="output-table-cell"></td><td id="bf-updated-8" class="output-table-cell"></td><td id="bf-updated-9" class="output-table-cell"></td><td id="bf-updated-10" class="output-table-cell"></td><td id="bf-updated-11" class="output-table-cell"></td><td id="bf-updated-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento (R$)</td><td id="bf-diff-0" class="diff-table-cell"></td><td id="bf-diff-1" class="diff-table-cell"></td><td id="bf-diff-2" class="diff-table-cell"></td><td id="bf-diff-3" class="diff-table-cell"></td><td id="bf-diff-4" class="diff-table-cell"></td><td id="bf-diff-5" class="diff-table-cell"></td><td id="bf-diff-6" class="diff-table-cell"></td><td id="bf-diff-7" class="diff-table-cell"></td><td id="bf-diff-8" class="diff-table-cell"></td><td id="bf-diff-9" class="diff-table-cell"></td><td id="bf-diff-10" class="diff-table-cell"></td><td id="bf-diff-11" class="diff-table-cell"></td><td id="bf-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">BF Mensal</td><td id="bf-monthly-0" class="output-table-cell"></td><td id="bf-monthly-1" class="output-table-cell"></td><td id="bf-monthly-2" class="output-table-cell"></td><td id="bf-monthly-3" class="output-table-cell"></td><td id="bf-monthly-4" class="output-table-cell"></td><td id="bf-monthly-5" class="output-table-cell"></td><td id="bf-monthly-6" class="output-table-cell"></td><td id="bf-monthly-7" class="output-table-cell"></td><td id="bf-monthly-8" class="output-table-cell"></td><td id="bf-monthly-9" class="output-table-cell"></td><td id="bf-monthly-10" class="output-table-cell"></td><td id="bf-monthly-11" class="output-table-cell"></td><td id="bf-monthly-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento Mensal (R$)</td><td id="bf-monthly-diff-0" class="diff-table-cell"></td><td id="bf-monthly-diff-1" class="diff-table-cell"></td><td id="bf-monthly-diff-2" class="diff-table-cell"></td><td id="bf-monthly-diff-3" class="diff-table-cell"></td><td id="bf-monthly-diff-4" class="diff-table-cell"></td><td id="bf-monthly-diff-5" class="diff-table-cell"></td><td id="bf-monthly-diff-6" class="diff-table-cell"></td><td id="bf-monthly-diff-7" class="diff-table-cell"></td><td id="bf-monthly-diff-8" class="diff-table-cell"></td><td id="bf-monthly-diff-9" class="diff-table-cell"></td><td id="bf-monthly-diff-10" class="diff-table-cell"></td><td id="bf-monthly-diff-11" class="diff-table-cell"></td><td id="bf-monthly-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">BF 45%/55%</td><td id="bf-percentage-0" class="output-table-cell"></td><td id="bf-percentage-1" class="output-table-cell"></td><td id="bf-percentage-2" class="output-table-cell"></td><td id="bf-percentage-3" class="output-table-cell"></td><td id="bf-percentage-4" class="output-table-cell"></td><td id="bf-percentage-5" class="output-table-cell"></td><td id="bf-percentage-6" class="output-table-cell"></td><td id="bf-percentage-7" class="output-table-cell"></td><td id="bf-percentage-8" class="output-table-cell"></td><td id="bf-percentage-9" class="output-table-cell"></td><td id="bf-percentage-10" class="output-table-cell"></td><td id="bf-percentage-11" class="output-table-cell"></td><td id="bf-percentage-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento 45%/55% (R$)</td><td id="bf-percentage-diff-0" class="diff-table-cell"></td><td id="bf-percentage-diff-1" class="diff-table-cell"></td><td id="bf-percentage-diff-2" class="diff-table-cell"></td><td id="bf-percentage-diff-3" class="diff-table-cell"></td><td id="bf-percentage-diff-4" class="diff-table-cell"></td><td id="bf-percentage-diff-5" class="diff-table-cell"></td><td id="bf-percentage-diff-6" class="diff-table-cell"></td><td id="bf-percentage-diff-7" class="diff-table-cell"></td><td id="bf-percentage-diff-8" class="diff-table-cell"></td><td id="bf-percentage-diff-9" class="diff-table-cell"></td><td id="bf-percentage-diff-10" class="diff-table-cell"></td><td id="bf-percentage-diff-11" class="diff-table-cell"></td><td id="bf-percentage-diff-12" class="diff-table-cell"></td></tr>
+          <!-- CF Rows -->
+          <tr data-grau="CF" class="border-b">
+            <td class="p-3 font-semibold text-gray-800 sticky-column">CF Base</td>
+            <td class="input-table-cell"><input type="number" value="18.50" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="20.10" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="22.30" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="24.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="26.20" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="28.50" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="31.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="33.20" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="35.60" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="38.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="38.80" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td>
+          </tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">CF Atual</td><td id="cf-updated-0" class="output-table-cell"></td><td id="cf-updated-1" class="output-table-cell"></td><td id="cf-updated-2" class="output-table-cell"></td><td id="cf-updated-3" class="output-table-cell"></td><td id="cf-updated-4" class="output-table-cell"></td><td id="cf-updated-5" class="output-table-cell"></td><td id="cf-updated-6" class="output-table-cell"></td><td id="cf-updated-7" class="output-table-cell"></td><td id="cf-updated-8" class="output-table-cell"></td><td id="cf-updated-9" class="output-table-cell"></td><td id="cf-updated-10" class="output-table-cell"></td><td id="cf-updated-11" class="output-table-cell"></td><td id="cf-updated-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento (R$)</td><td id="cf-diff-0" class="diff-table-cell"></td><td id="cf-diff-1" class="diff-table-cell"></td><td id="cf-diff-2" class="diff-table-cell"></td><td id="cf-diff-3" class="diff-table-cell"></td><td id="cf-diff-4" class="diff-table-cell"></td><td id="cf-diff-5" class="diff-table-cell"></td><td id="cf-diff-6" class="diff-table-cell"></td><td id="cf-diff-7" class="diff-table-cell"></td><td id="cf-diff-8" class="diff-table-cell"></td><td id="cf-diff-9" class="diff-table-cell"></td><td id="cf-diff-10" class="diff-table-cell"></td><td id="cf-diff-11" class="diff-table-cell"></td><td id="cf-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">CF Mensal</td><td id="cf-monthly-0" class="output-table-cell"></td><td id="cf-monthly-1" class="output-table-cell"></td><td id="cf-monthly-2" class="output-table-cell"></td><td id="cf-monthly-3" class="output-table-cell"></td><td id="cf-monthly-4" class="output-table-cell"></td><td id="cf-monthly-5" class="output-table-cell"></td><td id="cf-monthly-6" class="output-table-cell"></td><td id="cf-monthly-7" class="output-table-cell"></td><td id="cf-monthly-8" class="output-table-cell"></td><td id="cf-monthly-9" class="output-table-cell"></td><td id="cf-monthly-10" class="output-table-cell"></td><td id="cf-monthly-11" class="output-table-cell"></td><td id="cf-monthly-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento Mensal (R$)</td><td id="cf-monthly-diff-0" class="diff-table-cell"></td><td id="cf-monthly-diff-1" class="diff-table-cell"></td><td id="cf-monthly-diff-2" class="diff-table-cell"></td><td id="cf-monthly-diff-3" class="diff-table-cell"></td><td id="cf-monthly-diff-4" class="diff-table-cell"></td><td id="cf-monthly-diff-5" class="diff-table-cell"></td><td id="cf-monthly-diff-6" class="diff-table-cell"></td><td id="cf-monthly-diff-7" class="diff-table-cell"></td><td id="cf-monthly-diff-8" class="diff-table-cell"></td><td id="cf-monthly-diff-9" class="diff-table-cell"></td><td id="cf-monthly-diff-10" class="diff-table-cell"></td><td id="cf-monthly-diff-11" class="diff-table-cell"></td><td id="cf-monthly-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">CF 45%/55%</td><td id="cf-percentage-0" class="output-table-cell"></td><td id="cf-percentage-1" class="output-table-cell"></td><td id="cf-percentage-2" class="output-table-cell"></td><td id="cf-percentage-3" class="output-table-cell"></td><td id="cf-percentage-4" class="output-table-cell"></td><td id="cf-percentage-5" class="output-table-cell"></td><td id="cf-percentage-6" class="output-table-cell"></td><td id="cf-percentage-7" class="output-table-cell"></td><td id="cf-percentage-8" class="output-table-cell"></td><td id="cf-percentage-9" class="output-table-cell"></td><td id="cf-percentage-10" class="output-table-cell"></td><td id="cf-percentage-11" class="output-table-cell"></td><td id="cf-percentage-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento 45%/55% (R$)</td><td id="cf-percentage-diff-0" class="diff-table-cell"></td><td id="cf-percentage-diff-1" class="diff-table-cell"></td><td id="cf-percentage-diff-2" class="diff-table-cell"></td><td id="cf-percentage-diff-3" class="diff-table-cell"></td><td id="cf-percentage-diff-4" class="diff-table-cell"></td><td id="cf-percentage-diff-5" class="diff-table-cell"></td><td id="cf-percentage-diff-6" class="diff-table-cell"></td><td id="cf-percentage-diff-7" class="diff-table-cell"></td><td id="cf-percentage-diff-8" class="diff-table-cell"></td><td id="cf-percentage-diff-9" class="diff-table-cell"></td><td id="cf-percentage-diff-10" class="diff-table-cell"></td><td id="cf-percentage-diff-11" class="diff-table-cell"></td><td id="cf-percentage-diff-12" class="diff-table-cell"></td></tr>
+          <!-- DF Rows -->
+          <tr data-grau="DF" class="border-b">
+            <td class="p-3 font-semibold text-gray-800 sticky-column">DF Base</td>
+            <td class="input-table-cell"><input type="number" value="21.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="23.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="25.50" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="27.80" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="30.20" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="32.70" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="35.40" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="37.80" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="40.30" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="42.90" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="43.80" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td>
+          </tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">DF Atual</td><td id="df-updated-0" class="output-table-cell"></td><td id="df-updated-1" class="output-table-cell"></td><td id="df-updated-2" class="output-table-cell"></td><td id="df-updated-3" class="output-table-cell"></td><td id="df-updated-4" class="output-table-cell"></td><td id="df-updated-5" class="output-table-cell"></td><td id="df-updated-6" class="output-table-cell"></td><td id="df-updated-7" class="output-table-cell"></td><td id="df-updated-8" class="output-table-cell"></td><td id="df-updated-9" class="output-table-cell"></td><td id="df-updated-10" class="output-table-cell"></td><td id="df-updated-11" class="output-table-cell"></td><td id="df-updated-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento (R$)</td><td id="df-diff-0" class="diff-table-cell"></td><td id="df-diff-1" class="diff-table-cell"></td><td id="df-diff-2" class="diff-table-cell"></td><td id="df-diff-3" class="diff-table-cell"></td><td id="df-diff-4" class="diff-table-cell"></td><td id="df-diff-5" class="diff-table-cell"></td><td id="df-diff-6" class="diff-table-cell"></td><td id="df-diff-7" class="diff-table-cell"></td><td id="df-diff-8" class="diff-table-cell"></td><td id="df-diff-9" class="diff-table-cell"></td><td id="df-diff-10" class="diff-table-cell"></td><td id="df-diff-11" class="diff-table-cell"></td><td id="df-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">DF Mensal</td><td id="df-monthly-0" class="output-table-cell"></td><td id="df-monthly-1" class="output-table-cell"></td><td id="df-monthly-2" class="output-table-cell"></td><td id="df-monthly-3" class="output-table-cell"></td><td id="df-monthly-4" class="output-table-cell"></td><td id="df-monthly-5" class="output-table-cell"></td><td id="df-monthly-6" class="output-table-cell"></td><td id="df-monthly-7" class="output-table-cell"></td><td id="df-monthly-8" class="output-table-cell"></td><td id="df-monthly-9" class="output-table-cell"></td><td id="df-monthly-10" class="output-table-cell"></td><td id="df-monthly-11" class="output-table-cell"></td><td id="df-monthly-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento Mensal (R$)</td><td id="df-monthly-diff-0" class="diff-table-cell"></td><td id="df-monthly-diff-1" class="diff-table-cell"></td><td id="df-monthly-diff-2" class="diff-table-cell"></td><td id="df-monthly-diff-3" class="diff-table-cell"></td><td id="df-monthly-diff-4" class="diff-table-cell"></td><td id="df-monthly-diff-5" class="diff-table-cell"></td><td id="df-monthly-diff-6" class="diff-table-cell"></td><td id="df-monthly-diff-7" class="diff-table-cell"></td><td id="df-monthly-diff-8" class="diff-table-cell"></td><td id="df-monthly-diff-9" class="diff-table-cell"></td><td id="df-monthly-diff-10" class="diff-table-cell"></td><td id="df-monthly-diff-11" class="diff-table-cell"></td><td id="df-monthly-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">DF 45%/55%</td><td id="df-percentage-0" class="output-table-cell"></td><td id="df-percentage-1" class="output-table-cell"></td><td id="df-percentage-2" class="output-table-cell"></td><td id="df-percentage-3" class="output-table-cell"></td><td id="df-percentage-4" class="output-table-cell"></td><td id="df-percentage-5" class="output-table-cell"></td><td id="df-percentage-6" class="output-table-cell"></td><td id="df-percentage-7" class="output-table-cell"></td><td id="df-percentage-8" class="output-table-cell"></td><td id="df-percentage-9" class="output-table-cell"></td><td id="df-percentage-10" class="output-table-cell"></td><td id="df-percentage-11" class="output-table-cell"></td><td id="df-percentage-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento 45%/55% (R$)</td><td id="df-percentage-diff-0" class="diff-table-cell"></td><td id="df-percentage-diff-1" class="diff-table-cell"></td><td id="df-percentage-diff-2" class="diff-table-cell"></td><td id="df-percentage-diff-3" class="diff-table-cell"></td><td id="df-percentage-diff-4" class="diff-table-cell"></td><td id="df-percentage-diff-5" class="diff-table-cell"></td><td id="df-percentage-diff-6" class="diff-table-cell"></td><td id="df-percentage-diff-7" class="diff-table-cell"></td><td id="df-percentage-diff-8" class="diff-table-cell"></td><td id="df-percentage-diff-9" class="diff-table-cell"></td><td id="df-percentage-diff-10" class="diff-table-cell"></td><td id="df-percentage-diff-11" class="diff-table-cell"></td><td id="df-percentage-diff-12" class="diff-table-cell"></td></tr>
+          <!-- EF Rows -->
+          <tr data-grau="EF" class="border-b">
+            <td class="p-3 font-semibold text-gray-800 sticky-column">EF Base</td>
+            <td class="input-table-cell"><input type="number" value="24.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="26.20" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="28.60" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="31.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="33.50" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="36.20" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="39.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="41.60" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="44.30" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="47.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="47.90" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td><td class="input-table-cell"><input type="number" value="0.00" step="0.01" class="rounded-md"></td>
+          </tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">EF Atual</td><td id="ef-updated-0" class="output-table-cell"></td><td id="ef-updated-1" class="output-table-cell"></td><td id="ef-updated-2" class="output-table-cell"></td><td id="ef-updated-3" class="output-table-cell"></td><td id="ef-updated-4" class="output-table-cell"></td><td id="ef-updated-5" class="output-table-cell"></td><td id="ef-updated-6" class="output-table-cell"></td><td id="ef-updated-7" class="output-table-cell"></td><td id="ef-updated-8" class="output-table-cell"></td><td id="ef-updated-9" class="output-table-cell"></td><td id="ef-updated-10" class="output-table-cell"></td><td id="ef-updated-11" class="output-table-cell"></td><td id="ef-updated-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento (R$)</td><td id="ef-diff-0" class="diff-table-cell"></td><td id="ef-diff-1" class="diff-table-cell"></td><td id="ef-diff-2" class="diff-table-cell"></td><td id="ef-diff-3" class="diff-table-cell"></td><td id="ef-diff-4" class="diff-table-cell"></td><td id="ef-diff-5" class="diff-table-cell"></td><td id="ef-diff-6" class="diff-table-cell"></td><td id="ef-diff-7" class="diff-table-cell"></td><td id="ef-diff-8" class="diff-table-cell"></td><td id="ef-diff-9" class="diff-table-cell"></td><td id="ef-diff-10" class="diff-table-cell"></td><td id="ef-diff-11" class="diff-table-cell"></td><td id="ef-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">EF Mensal</td><td id="ef-monthly-0" class="output-table-cell"></td><td id="ef-monthly-1" class="output-table-cell"></td><td id="ef-monthly-2" class="output-table-cell"></td><td id="ef-monthly-3" class="output-table-cell"></td><td id="ef-monthly-4" class="output-table-cell"></td><td id="ef-monthly-5" class="output-table-cell"></td><td id="ef-monthly-6" class="output-table-cell"></td><td id="ef-monthly-7" class="output-table-cell"></td><td id="ef-monthly-8" class="output-table-cell"></td><td id="ef-monthly-9" class="output-table-cell"></td><td id="ef-monthly-10" class="output-table-cell"></td><td id="ef-monthly-11" class="output-table-cell"></td><td id="ef-monthly-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento Mensal (R$)</td><td id="ef-monthly-diff-0" class="diff-table-cell"></td><td id="ef-monthly-diff-1" class="diff-table-cell"></td><td id="ef-monthly-diff-2" class="diff-table-cell"></td><td id="ef-monthly-diff-3" class="diff-table-cell"></td><td id="ef-monthly-diff-4" class="diff-table-cell"></td><td id="ef-monthly-diff-5" class="diff-table-cell"></td><td id="ef-monthly-diff-6" class="diff-table-cell"></td><td id="ef-monthly-diff-7" class="diff-table-cell"></td><td id="ef-monthly-diff-8" class="diff-table-cell"></td><td id="ef-monthly-diff-9" class="diff-table-cell"></td><td id="ef-monthly-diff-10" class="diff-table-cell"></td><td id="ef-monthly-diff-11" class="diff-table-cell"></td><td id="ef-monthly-diff-12" class="diff-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">EF 45%/55%</td><td id="ef-percentage-0" class="output-table-cell"></td><td id="ef-percentage-1" class="output-table-cell"></td><td id="ef-percentage-2" class="output-table-cell"></td><td id="ef-percentage-3" class="output-table-cell"></td><td id="ef-percentage-4" class="output-table-cell"></td><td id="ef-percentage-5" class="output-table-cell"></td><td id="ef-percentage-6" class="output-table-cell"></td><td id="ef-percentage-7" class="output-table-cell"></td><td id="ef-percentage-8" class="output-table-cell"></td><td id="ef-percentage-9" class="output-table-cell"></td><td id="ef-percentage-10" class="output-table-cell"></td><td id="ef-percentage-11" class="output-table-cell"></td><td id="ef-percentage-12" class="output-table-cell"></td></tr>
+          <tr class="border-b bg-gray-50"><td class="p-3 text-sm font-semibold text-gray-600 sticky-column">Aumento 45%/55% (R$)</td><td id="ef-percentage-diff-0" class="diff-table-cell"></td><td id="ef-percentage-diff-1" class="diff-table-cell"></td><td id="ef-percentage-diff-2" class="diff-table-cell"></td><td id="ef-percentage-diff-3" class="diff-table-cell"></td><td id="ef-percentage-diff-4" class="diff-table-cell"></td><td id="ef-percentage-diff-5" class="diff-table-cell"></td><td id="ef-percentage-diff-6" class="diff-table-cell"></td><td id="ef-percentage-diff-7" class="diff-table-cell"></td><td id="ef-percentage-diff-8" class="diff-table-cell"></td><td id="ef-percentage-diff-9" class="diff-table-cell"></td><td id="ef-percentage-diff-10" class="diff-table-cell"></td><td id="ef-percentage-diff-11" class="diff-table-cell"></td><td id="ef-percentage-diff-12" class="diff-table-cell"></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 class="text-xl font-bold text-gray-800 mb-3">Gerenciar Funcionários</h2>
+    <div class="space-y-4 mb-4">
+      <div>
+        <label for="nomeFunc" class="block text-sm font-semibold text-gray-700 mb-1">Nome do Funcionário</label>
+        <input type="text" id="nomeFunc" placeholder="Ex: João Silva" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500">
+      </div>
+      <div>
+        <label for="grauFunc" class="block text-sm font-semibold text-gray-700 mb-1">Grau</label>
+        <select id="grauFunc" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500">
+          <option value="AF">AF</option>
+          <option value="BF">BF</option>
+          <option value="CF">CF</option>
+          <option value="DF">DF</option>
+          <option value="EF">EF</option>
+        </select>
+      </div>
+      <div>
+        <label for="dataFunc" class="block text-sm font-semibold text-gray-700 mb-1">Data de Entrada</label>
+        <input type="date" id="dataFunc" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-500">
+      </div>
+    </div>
+    <button onclick="addEmployee()" class="w-full p-3 bg-purple-600 text-white font-semibold rounded-lg shadow-md hover:bg-purple-700 transition-colors mb-6">
+      <span class="mr-2">➕</span> Adicionar Funcionário
+    </button>
+    
+    <div class="mb-4">
+        <label for="listaFunc" class="block text-sm font-semibold text-gray-700 mb-1">Selecionar Funcionário</label>
+        <select id="listaFunc" class="w-full p-3 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <option value="">-- Selecione --</option>
+        </select>
+    </div>
+
+    <div id="funcionarioDetails" class="bg-gray-100 p-6 rounded-xl shadow-inner hidden">
+        <h3 class="text-lg font-bold text-gray-800 mb-2">Detalhes do Funcionário (Salário Base)</h3>
+        <div class="text-sm text-gray-600 mb-4">
+          <p>Tempo na empresa: <span id="tempo" class="font-semibold text-gray-800">0</span> meses</p>
+          <p>Tempo na empresa: <span id="anos" class="font-semibold text-gray-800">0</span> ano(s) e <span id="mesesExtras" class="font-semibold text-gray-800">0</span> mês(es)</p>
+          <p>Step Atual: <span id="step" class="font-semibold text-gray-800">0</span></p>
+        </div>
+        
+        <div class="flex flex-col md:flex-row justify-around gap-4 mb-4">
+          <div class="bg-white p-4 rounded-lg shadow w-full text-center">
+            <div class="text-xs text-gray-500">Salário por Hora (Base)</div>
+            <div id="salarioHora" class="text-xl font-bold text-gray-800 mt-1">R$ 0,00</div>
+          </div>
+          <div class="bg-white p-4 rounded-lg shadow w-full text-center">
+            <div class="text-xs text-gray-500">Salário Mensal (Base)</div>
+            <div id="salarioMensal" class="text-xl font-bold text-gray-800 mt-1">R$ 0,00</div>
+          </div>
+        </div>
+        
+        <div class="flex flex-col md:flex-row justify-around gap-4 mb-4">
+          <div class="bg-white p-4 rounded-lg shadow w-full text-center">
+            <div class="text-xs text-gray-500">Adiantamento (45% - Base)</div>
+            <div id="adiantamento" class="text-lg font-semibold text-gray-700 mt-1">R$ 0,00</div>
+          </div>
+          <div class="bg-white p-4 rounded-lg shadow w-full text-center">
+            <div class="text-xs text-gray-500">Restante (55% - Base)</div>
+            <div id="restante" class="text-lg font-semibold text-gray-700 mt-1">R$ 0,00</div>
+          </div>
+        </div>
+        <button onclick="confirmarRemocao()" class="w-full mt-4 p-3 bg-red-600 text-white font-semibold rounded-lg shadow-md hover:bg-red-700 transition-colors">
+            <span class="mr-2">🗑️</span> Remover Funcionário
+        </button>
+    </div>
+    
+    <div id="big-salary" class="bg-blue-100 text-blue-800 text-4xl font-extrabold text-center p-6 rounded-xl shadow-inner mt-6 mb-6">
+      R$ 0,00
+    </div>
+
+    <div id="calculationSections" class="hidden space-y-8 mt-8">
+      
+      <div class="bg-gray-100 p-6 rounded-xl shadow-inner">
+        <h3 class="text-lg font-bold text-gray-800 mb-3">💰 13º Salário</h3>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+          <div>
+            <label for="data13_1" class="block text-sm font-medium text-gray-700">Data 1ª Parcela</label>
+            <input type="date" id="data13_1" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+          <div>
+            <label for="data13_2" class="block text-sm font-medium text-gray-700">Data 2ª Parcela</label>
+            <input type="date" id="data13_2" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-center mt-4">
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">Salário Base p/ Cálculo</div>
+            <div id="salarioBase13_1" class="text-sm font-semibold text-blue-600 mb-2">R$ 0,00</div>
+            <div class="text-xs text-gray-500">1ª Parcela Bruta</div>
+            <div id="valor13_1Bruto" class="text-md font-semibold text-gray-800 mt-1">R$ 0,00</div>
+            <div class="text-xs text-gray-500 mt-2">1ª Parcela Líquida</div>
+            <div id="valor13_1Liquido" class="text-md font-semibold text-green-600 mt-1">R$ 0,00</div>
+          </div>
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">Salário Base p/ Cálculo</div>
+            <div id="salarioBase13_2" class="text-sm font-semibold text-blue-600 mb-2">R$ 0,00</div>
+            <div class="text-xs text-gray-500">2ª Parcela Bruta</div>
+            <div id="valor13_2Bruto" class="text-md font-semibold text-gray-800 mt-1">R$ 0,00</div>
+            <div class="text-xs text-gray-500 mt-2">2ª Parcela Líquida</div>
+            <div id="valor13_2Liquido" class="text-md font-semibold text-green-600 mt-1">R$ 0,00</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bg-gray-100 p-6 rounded-xl shadow-inner">
+        <h3 class="text-lg font-bold text-gray-800 mb-3">🏖️ Férias</h3>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+          <div>
+            <label for="dataFerias" class="block text-sm font-medium text-gray-700">Data Início</label>
+            <input type="date" id="dataFerias" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+          <div>
+            <label for="diasFerias" class="block text-sm font-medium text-gray-700">Dias de Férias</label>
+            <input type="number" id="diasFerias" value="30" min="1" max="30" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-center mt-4">
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">Valor Bruto</div>
+            <div id="valorFeriasBruto" class="text-lg font-semibold text-gray-800 mt-1">R$ 0,00</div>
+          </div>
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">Descontos</div>
+            <div id="valorFeriasDescontos" class="text-lg font-semibold text-red-600 mt-1">R$ 0,00</div>
+          </div>
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">Valor Líquido</div>
+            <div id="valorFeriasLiquido" class="text-lg font-semibold text-green-600 mt-1">R$ 0,00</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bg-gray-100 p-6 rounded-xl shadow-inner">
+        <h3 class="text-lg font-bold text-gray-800 mb-3">🍔 Vale-Alimentação</h3>
+        <div class="mb-4">
+          <label for="vaBase" class="block text-sm font-medium text-gray-700">Valor Base do VA</label>
+          <input type="number" id="vaBase" value="700.00" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+        </div>
+        <p class="text-sm text-gray-600 mb-4">Reajuste: Inflação do ano + 2% de aumento real.</p>
+        <div class="grid grid-cols-1 gap-4 text-center">
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">Novo Valor do VA</div>
+            <div id="novoVA" class="text-lg font-semibold text-gray-800 mt-1">R$ 0,00</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="bg-gray-100 p-6 rounded-xl shadow-inner">
+        <h3 class="text-lg font-bold text-gray-800 mb-3">📈 PLR</h3>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+          <div>
+            <label for="dataPLR1" class="block text-sm font-medium text-gray-700">Data 1ª Parcela PLR</label>
+            <input type="date" id="dataPLR1" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+          <div>
+            <label for="valorPLRAnterior" class="block text-sm font-medium text-gray-700">Valor PLR Ano Anterior</label>
+            <input type="number" id="valorPLRAnterior" value="17631.00" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+          <div>
+            <label for="valorPLRAtual" class="block text-sm font-medium text-gray-700">Valor PLR Acertado Este Ano</label>
+            <input type="number" id="valorPLRAtual" value="20300.00" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+          <div>
+            <label for="inflacaoPLR" class="block text-sm font-medium text-gray-700">Inflação Anual (%)</label>
+            <input type="number" id="inflacaoPLR" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+          <div>
+            <label for="valorAdicionalPLR" class="block text-sm font-medium text-gray-700">Valor Adicional</label>
+            <input type="number" id="valorAdicionalPLR" value="0" step="0.01" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2">
+          </div>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-center mt-4">
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">1ª Parcela Bruta</div>
+            <div id="plr1Bruta" class="text-md font-semibold text-gray-800 mt-1">R$ 0,00</div>
+            <div class="text-xs text-gray-500 mt-2">1ª Parcela Líquida</div>
+            <div id="plr1Liquida" class="text-lg font-semibold text-green-600 mt-1">R$ 0,00</div>
+          </div>
+          <div class="bg-white p-4 rounded-lg shadow">
+            <div class="text-xs text-gray-500">2ª Parcela Bruta</div>
+            <div id="plr2Bruta" class="text-md font-semibold text-gray-800 mt-1">R$ 0,00</div>
+            <div class="text-xs text-gray-500 mt-2">2ª Parcela Líquida</div>
+            <div id="plr2Liquida" class="text-lg font-semibold text-green-600 mt-1">R$ 0,00</div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <div class="timeline bg-gray-100 p-4 rounded-xl shadow-inner max-h-96 overflow-y-auto mb-6">
+      <h3 class="text-lg font-bold text-gray-800 mb-3">Cronograma de Evolução Salarial</h3>
+      <div id="cronogramaEvolucao" class="text-gray-500 text-sm">
+        Selecione um funcionário para ver o cronograma de evolução.
+      </div>
+    </div>
+
+    <div class="flex flex-col md:flex-row gap-4">
+        <button onclick="updateData()" class="w-full p-3 bg-green-600 text-white font-semibold rounded-lg shadow-md hover:bg-green-700 transition-colors">
+            <span class="mr-2">🔄</span> Salvar e Atualizar</span>
+        </button>
+        <button onclick="exportToExcel()" class="w-full p-3 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition-colors">
+            <span class="mr-2">📥</span> Exportar para Excel
+        </button>
+    </div>
+    
+    <div class="mt-6 text-center text-xs text-gray-500">
+        <p>Versão do App: 3.2</p>
+        <p>Última atualização: 21/09/2025</p>
+        <p>Desenvolvido por: Luan & Gemini - <a href="mailto:luanbc9@msn.com" class="underline">luanbc9@msn.com</a></p>
+    </div>
+
+  </div>
+
+  <script>
+    const horasMensais = 173.93;
+    const cronogramaEvolucao = [
+      { step: 1, meses: 6, descricao: "Step 1" }, { step: 2, meses: 6, descricao: "Step 2" },
+      { step: 3, meses: 6, descricao: "Step 3" }, { step: 4, meses: 6, descricao: "Step 4" },
+      { step: null, meses: 12, descricao: "Congelamento" },
+      { step: 5, meses: 8, descricao: "Step 5" }, { step: 6, meses: 8, descricao: "Step 6" },
+      { step: 7, meses: 9, descricao: "Step 7" }, { step: 8, meses: 9, descricao: "Step 8" },
+      { step: 9, meses: 10, descricao: "Step 9" }, { step: 10, meses: 10, descricao: "Step 10" },
+      { step: 11, meses: 12, descricao: "Step 11" }, { step: 12, meses: 12, descricao: "Step 12" }
+    ];
+    
+    // Tabelas de tributação (2024) - Manter atualizadas anualmente
+    const tabelas = {
+        inss: [
+            { limite: 1412.00, aliquota: 0.075 }, { limite: 2666.68, aliquota: 0.09 },
+            { limite: 4000.03, aliquota: 0.12 }, { limite: 7786.02, aliquota: 0.14 }
+        ],
+        ir: [
+            { limite: 2259.20, aliquota: 0, deducao: 0 }, { limite: 2826.65, aliquota: 0.075, deducao: 169.44 },
+            { limite: 3751.05, aliquota: 0.15, deducao: 381.44 }, { limite: 4664.68, aliquota: 0.225, deducao: 662.77 },
+            { limite: Infinity, aliquota: 0.275, deducao: 896.00 }
+        ],
+        irPlr: [
+            { limite: 7640.80, aliquota: 0, deducao: 0 }, { limite: 9922.28, aliquota: 0.075, deducao: 573.06 },
+            { limite: 13167.00, aliquota: 0.15, deducao: 1317.23 }, { limite: 16380.38, aliquota: 0.225, deducao: 2304.76 },
+            { limite: Infinity, aliquota: 0.275, deducao: 3123.78 }
+        ]
+    };
+
+    let funcionarios = [];
+    const tabelaBase = {};
+    let unsubscribeFirestore = null;
+
+    // --- Modal Functions ---
+    function customAlert(message) { document.getElementById('alertMessage').textContent = message; document.getElementById('customAlert').classList.remove('hidden'); document.getElementById('customAlert').classList.add('flex'); }
+    function closeAlert() { document.getElementById('customAlert').classList.remove('flex'); document.getElementById('customAlert').classList.add('hidden'); }
+    function confirmarRemocao() { const s = document.getElementById("listaFunc").value; if (s === "") { customAlert("Selecione um funcionário."); return; } document.getElementById('confirmMessage').textContent = `Tem certeza que deseja remover ${funcionarios[s].name}?`; document.getElementById('confirmModal').classList.remove('hidden'); document.getElementById('confirmModal').classList.add('flex'); }
+    function fecharConfirmModal() { document.getElementById('confirmModal').classList.remove('flex'); document.getElementById('confirmModal').classList.add('hidden'); }
+
+    // --- Date and Helper Functions ---
+    function parseDateAsUTC(dateStr) { if (!dateStr) return null; const [year, month, day] = dateStr.split('-').map(Number); return new Date(Date.UTC(year, month - 1, day)); }
+    function getCarnivalDate(year) { const a = year % 19, b = Math.floor(year / 100), c = year % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451); const month = Math.floor((h + l - 7 * m + 114) / 31), day = ((h + l - 7 * m + 114) % 31) + 1; const ed = new Date(Date.UTC(year, month - 1, day)); ed.setUTCDate(ed.getUTCDate() - 49); return ed; }
+
+    // --- Firestore Functions ---
+    async function updateFirestoreEmployees() { if (!window.firebase.db) return; const u = window.firebase.userId(); if (!u) { customAlert("ID do usuário não disponível."); return; } const ref = window.firebase.doc(window.firebase.db, `artifacts/${window.firebase.appId}/users/${u}/employees/data`); try { await window.firebase.setDoc(ref, { data: JSON.stringify(funcionarios) }, { merge: true }); console.log("Firestore updated."); } catch (e) { console.error("Firestore update error:", e); } }
+    async function loadInitialData() { if (!window.firebase.db || !window.firebase.userId()) return; const u = window.firebase.userId(); const ref = window.firebase.doc(window.firebase.db, `artifacts/${window.firebase.appId}/users/${u}/employees/data`); if (unsubscribeFirestore) unsubscribeFirestore(); unsubscribeFirestore = window.firebase.onSnapshot(ref, (snap) => { if (snap.exists() && snap.data().data) { try { funcionarios = JSON.parse(snap.data().data); updateEmployeeList(); } catch (e) { console.error("Firestore parse error:", e); } } else { funcionarios = []; updateEmployeeList(); } }, (e) => { console.error("Firestore snapshot error:", e); }); }
+
+    // --- Main App Logic & UI Updates ---
+    function updateSalaryTable() { document.querySelectorAll("table#tabelaBase tbody tr[data-grau]").forEach(tr => { const grade = tr.getAttribute('data-grau'); tabelaBase[grade] = Array.from(tr.querySelectorAll("input")).map(input => parseFloat(input.value) || 0); }); updateUpdatedTableRows(); loadSelectedEmployee(); }
+    function updateUpdatedTableRows() { const inflation = parseFloat(document.getElementById("inflacao").value) || 0; for (const grade in tabelaBase) { for (let i = 0; i <= 12; i++) { if (tabelaBase[grade] && tabelaBase[grade][i] !== undefined) { const baseValue = tabelaBase[grade][i]; const updatedValue = baseValue * (1 + inflation / 100); const diffValue = updatedValue - baseValue; const baseMonthlyValue = baseValue * horasMensais, updatedMonthlyValue = updatedValue * horasMensais; const diffMonthlyValue = updatedMonthlyValue - baseMonthlyValue; const baseAdiantamento = baseMonthlyValue * 0.45, updatedAdiantamento = updatedMonthlyValue * 0.45, diffAdiantamento = updatedAdiantamento - baseAdiantamento; const baseRestante = baseMonthlyValue * 0.55, updatedRestante = updatedMonthlyValue * 0.55, diffRestante = updatedRestante - baseRestante; document.getElementById(`${grade.toLowerCase()}-updated-${i}`).innerHTML = `<div class="comparison-container"><span class="value-new">R$ ${updatedValue.toFixed(2).replace('.', ',')}</span><span class="value-old">(${baseValue.toFixed(2).replace('.', ',')})</span></div>`; document.getElementById(`${grade.toLowerCase()}-diff-${i}`).textContent = `+ R$ ${diffValue.toFixed(2).replace('.', ',')}`; document.getElementById(`${grade.toLowerCase()}-monthly-${i}`).innerHTML = `<div class="comparison-container"><span class="value-new">R$ ${updatedMonthlyValue.toFixed(2).replace('.', ',')}</span><span class="value-old">(${baseMonthlyValue.toFixed(2).replace('.', ',')})</span></div>`; document.getElementById(`${grade.toLowerCase()}-monthly-diff-${i}`).textContent = `+ R$ ${diffMonthlyValue.toFixed(2).replace('.', ',')}`; document.getElementById(`${grade.toLowerCase()}-percentage-${i}`).innerHTML = `<div class="comparison-container"><span class="value-new">45%: R$ ${updatedAdiantamento.toFixed(2).replace('.', ',')}</span><span class="value-old">(${baseAdiantamento.toFixed(2).replace('.', ',')})</span></div><div class="comparison-container"><span class="value-new">55%: R$ ${updatedRestante.toFixed(2).replace('.', ',')}</span><span class="value-old">(${baseRestante.toFixed(2).replace('.', ',')})</span></div>`; document.getElementById(`${grade.toLowerCase()}-percentage-diff-${i}`).innerHTML = `45%: + R$ ${diffAdiantamento.toFixed(2).replace('.', ',')}<br>55%: + R$ ${diffRestante.toFixed(2).replace('.', ',')}`; } } } }
+    function addEmployee() { const name = document.getElementById("nomeFunc").value.trim(); const grade = document.getElementById("grauFunc").value; const date = document.getElementById("dataFunc").value; if (!name || !date) { customAlert("Preencha nome e data de entrada."); return; } funcionarios.push({ name, grade, entryDate: date }); updateEmployeeList(); document.getElementById("nomeFunc").value = ""; document.getElementById("dataFunc").value = ""; updateFirestoreEmployees(); }
+    function removerFuncionarioSelecionado() { const s = document.getElementById("listaFunc").value; if (s === "") return; funcionarios.splice(s, 1); updateFirestoreEmployees(); document.getElementById("listaFunc").value = ""; updateEmployeeList(); loadSelectedEmployee(); fecharConfirmModal(); customAlert("Funcionário removido com sucesso!"); }
+    function updateEmployeeList() { const s = document.getElementById("listaFunc"); const v = s.value; s.innerHTML = '<option value="">-- Selecione --</option>'; funcionarios.forEach((f, i) => { const o = document.createElement("option"); o.value = i; o.textContent = `${f.name} (${f.grade})`; s.appendChild(o); }); s.value = v; }
+    
+    function getEmployeeStepAtDate(employee, dateStr) {
+        if (!employee || !dateStr) return 0;
+        const entryDate = parseDateAsUTC(employee.entryDate);
+        const targetDate = parseDateAsUTC(dateStr);
+        if (!entryDate || !targetDate) return 0;
+        let months = (targetDate.getUTCFullYear() - entryDate.getUTCFullYear()) * 12 - entryDate.getUTCMonth() + targetDate.getUTCMonth();
+        if (targetDate.getUTCDate() < entryDate.getUTCDate()) months--;
+        months = Math.max(0, months);
+        let calculatedStep = 0, accumulatedMonths = 0;
+        for (const stage of cronogramaEvolucao) { accumulatedMonths += stage.meses; if (stage.step !== null && months >= accumulatedMonths) calculatedStep = stage.step; else if (stage.step === null) continue; else break; }
+        const cutoffDate = new Date(Date.UTC(2021, 0, 1));
+        if (entryDate >= cutoffDate) {
+            return Math.min(calculatedStep, 10);
+        }
+        return Math.min(calculatedStep, 12);
+    }
+
+    function calculateMonths(d) { const e = parseDateAsUTC(d); const t = new Date(); if (!e) return 0; let m = (t.getFullYear() - e.getUTCFullYear()) * 12 - e.getUTCMonth() + t.getMonth(); if (t.getDate() < e.getUTCDate()) m--; return Math.max(0, m); }
+    function generateTimeline(d) { const s = parseDateAsUTC(d); if (!s) return ""; let c = new Date(s); let t = [{ step: 0, date: new Date(s), description: "Data de entrada - Step 0" }]; for (const g of cronogramaEvolucao) { c.setUTCMonth(c.getUTCMonth() + g.meses); t.push({ step: g.step, date: new Date(c), description: g.descricao, congelamento: g.step === null }); } return t; }
+    
+    // --- Tax Calculation Functions ---
+    function calculateINSS(s) { let t = 0, r = s, p = 0; const c = 908.85; for (const g of tabelas.inss) { if (r <= 0) break; const a = Math.min(r, g.limite - p); t += a * g.aliquota; r -= a; p = g.limite; } return Math.min(t, c); }
+    function calculateIR(b, p = false) { const t = p ? tabelas.irPlr : tabelas.ir; let i = 0; for (const f of t) { if (b <= f.limite) { i = (b * f.aliquota) - f.deducao; break; } } return i > 0 ? i : 0; }
+    function getMonthsWorkedInYear(e, y) { const d = parseDateAsUTC(e); if (!d || d.getUTCFullYear() > y) return 0; let sm = (d.getUTCFullYear() === y) ? d.getUTCMonth() : 0; let sd = (d.getUTCFullYear() === y) ? d.getUTCDate() : 1; let mc = 0; const dim = new Date(Date.UTC(y, sm + 1, 0)).getUTCDate(); if (dim - sd + 1 >= 15) { mc++; } mc += (11 - sm); return Math.min(mc, 12); }
+    
+    // --- Benefit Calculation Functions ---
+    function getApplicableSalary(employee, calculationDateStr) { if (!employee || !calculationDateStr) return 0; const calculationDate = parseDateAsUTC(calculationDateStr); if (!calculationDate) return 0; const year = calculationDate.getUTCFullYear(); const inflationCutoffDate = new Date(Date.UTC(year, 8, 30)); let inflationToApply = (calculationDate > inflationCutoffDate) ? parseFloat(document.getElementById("inflacao").value) || 0 : 0; const stepAtDate = getEmployeeStepAtDate(employee, calculationDateStr); if (!tabelaBase[employee.grade] || tabelaBase[employee.grade][stepAtDate] === undefined) return 0; const hourlyRateBase = tabelaBase[employee.grade][stepAtDate]; return hourlyRateBase * (1 + inflationToApply / 100) * horasMensais; }
+    function calculateThirteenthSalary() { const s = document.getElementById("listaFunc").value; const f = ["valor13_1Bruto", "valor13_1Liquido", "valor13_2Bruto", "valor13_2Liquido", "salarioBase13_1", "salarioBase13_2"].map(id => document.getElementById(id)); const c = () => f.forEach(el => el.textContent = 'R$ 0,00'); if (s === "") { c(); return; } const emp = funcionarios[s]; const d1 = document.getElementById("data13_1").value, d2 = document.getElementById("data13_2").value; if (!d1 || !d2) { c(); return; } const year = parseDateAsUTC(d2).getUTCFullYear(); const months = getMonthsWorkedInYear(emp.entryDate, year); const sal1 = getApplicableSalary(emp, d1); const p1 = (sal1 / 12) * months * 0.5; const sal2 = getApplicableSalary(emp, d2); const total = (sal2 / 12) * months; const p2 = total - p1; const inss = calculateINSS(total); const ir = calculateIR(total - inss); f[0].textContent = `R$ ${p1.toFixed(2).replace('.', ',')}`; f[1].textContent = `R$ ${p1.toFixed(2).replace('.', ',')}`; f[2].textContent = `R$ ${p2.toFixed(2).replace('.', ',')}`; f[3].textContent = `R$ ${(p2 - inss - ir).toFixed(2).replace('.', ',')}`; f[4].textContent = `R$ ${sal1.toFixed(2).replace('.', ',')}`; f[5].textContent = `R$ ${sal2.toFixed(2).replace('.', ',')}`; }
+    function calculateVacation() { const s = document.getElementById("listaFunc").value; const f = ["valorFeriasBruto", "valorFeriasDescontos", "valorFeriasLiquido"].map(id => document.getElementById(id)); const c = () => f.forEach(el => el.textContent = 'R$ 0,00'); if (s === "") { c(); return; } const emp = funcionarios[s]; const d = document.getElementById("dataFerias").value; if (!d) { c(); return; } const dias = parseFloat(document.getElementById("diasFerias").value) || 30; const sal = getApplicableSalary(emp, d); const bruto = (sal / 30) * dias * (4/3); const inss = calculateINSS(bruto); const ir = calculateIR(bruto - inss); f[0].textContent = `R$ ${bruto.toFixed(2).replace('.', ',')}`; f[1].textContent = `R$ ${(inss + ir).toFixed(2).replace('.', ',')}`; f[2].textContent = `R$ ${(bruto - inss - ir).toFixed(2).replace('.', ',')}`; }
+    function calculateVA() { const v = parseFloat(document.getElementById("vaBase").value) || 0; const i = parseFloat(document.getElementById("inflacao").value) || 0; document.getElementById("novoVA").textContent = `R$ ${(v * (1 + i / 100) * 1.02).toFixed(2).replace('.', ',')}`; }
+    function calculatePLR() { const s = document.getElementById("listaFunc").value; const f = ["plr1Bruta", "plr1Liquida", "plr2Bruta", "plr2Liquida"].map(id => document.getElementById(id)); const c = () => f.forEach(el => el.textContent = 'R$ 0,00'); if (s === "") { c(); return; } const emp = funcionarios[s]; const d1 = document.getElementById("dataPLR1").value; if (!d1) { c(); return; } const vpa = parseFloat(document.getElementById("valorPLRAnterior").value) || 0; const vplra = parseFloat(document.getElementById("valorPLRAtual").value) || 0; const inf = parseFloat(document.getElementById("inflacaoPLR").value) || 0; const va = parseFloat(document.getElementById("valorAdicionalPLR").value) || 0; const year = parseDateAsUTC(d1).getUTCFullYear(); const months = getMonthsWorkedInYear(emp.entryDate, year); const prop = months / 12; const p1t = vpa * 0.52; const p2t = (vpa * 0.48) + (vplra - vpa) + ((vpa * 0.48) * (inf / 100)) + va; const totalProp = (p1t + p2t) * prop; const entry = parseDateAsUTC(emp.entryDate); const plr1d = parseDateAsUTC(d1); if (entry > plr1d) { const ir = calculateIR(totalProp, true); c(); f[2].textContent = `R$ ${totalProp.toFixed(2).replace('.', ',')}`; f[3].textContent = `R$ ${(totalProp - ir).toFixed(2).replace('.', ',')}`; } else { const p1b = p1t * prop; const p2b = p2t * prop; const ir1 = calculateIR(p1b, true); const irT = calculateIR(p1b + p2b, true); const ir2 = irT - ir1; f[0].textContent = `R$ ${p1b.toFixed(2).replace('.', ',')}`; f[1].textContent = `R$ ${(p1b - ir1).toFixed(2).replace('.', ',')}`; f[2].textContent = `R$ ${p2b.toFixed(2).replace('.', ',')}`; f[3].textContent = `R$ ${(p2b - ir2).toFixed(2).replace('.', ',')}`; } }
+    
+    function loadSelectedEmployee() {
+      const selectedIndex = document.getElementById("listaFunc").value;
+      const detailsDiv = document.getElementById("funcionarioDetails"); const bigSalaryDiv = document.getElementById("big-salary"); const cronogramaDiv = document.getElementById("cronogramaEvolucao"); const calculationSections = document.getElementById("calculationSections");
+      if (selectedIndex === "") { detailsDiv.classList.add("hidden"); calculationSections.classList.add("hidden"); bigSalaryDiv.textContent = "R$ 0,00"; cronogramaDiv.innerHTML = "Selecione um funcionário."; return; }
+      detailsDiv.classList.remove("hidden"); calculationSections.classList.remove("hidden");
+      const funcionario = funcionarios[selectedIndex];
+      const today = new Date();
+      const currentYear = today.getFullYear();
+      const data13_1_input = document.getElementById("data13_1"), data13_2_input = document.getElementById("data13_2"), dataPLR1_input = document.getElementById("dataPLR1");
+      const carnivalPaymentDate = getCarnivalDate(currentYear);
+      const mesesNaEmpresa = calculateMonths(funcionario.entryDate);
+      if (mesesNaEmpresa >= 12 && parseDateAsUTC(funcionario.entryDate) < carnivalPaymentDate) { data13_1_input.value = carnivalPaymentDate.toISOString().split('T')[0]; } else { data13_1_input.value = `${currentYear}-11-30`; }
+      data13_2_input.value = `${currentYear}-12-20`;
+      if (!dataPLR1_input.value) dataPLR1_input.value = `${currentYear}-05-31`;
+      
+      const stepAtual = getEmployeeStepAtDate(funcionario, new Date().toISOString().split('T')[0]);
+      const salarioHoraBase = (tabelaBase[funcionario.grade] && tabelaBase[funcionario.grade][stepAtual] !== undefined) ? tabelaBase[funcionario.grade][stepAtual] : 0;
+      const salarioMensalBase = salarioHoraBase * horasMensais;
+      
+      document.getElementById("salarioHora").textContent = `R$ ${salarioHoraBase.toFixed(2).replace('.', ',')}`; document.getElementById("salarioMensal").textContent = `R$ ${salarioMensalBase.toFixed(2).replace('.', ',')}`; document.getElementById("adiantamento").textContent = `R$ ${(salarioMensalBase * 0.45).toFixed(2).replace('.', ',')}`; document.getElementById("restante").textContent = `R$ ${(salarioMensalBase * 0.55).toFixed(2).replace('.', ',')}`;
+      
+      const todayUTC = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+      const inflationCutoffDate = new Date(Date.UTC(currentYear, 8, 30));
+      let salarioMensalVigente = salarioMensalBase;
+      if (todayUTC > inflationCutoffDate) { const inflation = parseFloat(document.getElementById("inflacao").value) || 0; salarioMensalVigente = salarioMensalBase * (1 + inflation / 100); }
+      bigSalaryDiv.textContent = `R$ ${salarioMensalVigente.toFixed(2).replace('.', ',')}`;
+      document.getElementById("tempo").textContent = mesesNaEmpresa; document.getElementById("anos").textContent = Math.floor(mesesNaEmpresa / 12); document.getElementById("mesesExtras").textContent = mesesNaEmpresa % 12; document.getElementById("step").textContent = stepAtual;
+      
+      const timeline = generateTimeline(funcionario.entryDate);
+      cronogramaDiv.innerHTML = timeline.map(item => { const itemDate = new Date(item.date); const isPast = todayUTC >= itemDate; const activeClass = isPast ? 'text-green-600' : 'text-gray-500'; const stepDisplay = item.step !== null ? `Step ${item.step}` : 'Congelamento'; return `<div class="relative pl-8 pb-4"><div class="absolute w-2 h-2 bg-blue-500 rounded-full mt-1 left-0"></div><p class="text-xs ${activeClass}">${itemDate.toLocaleDateString('pt-BR', { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' })}</p><p class="text-sm text-gray-700">${stepDisplay}: ${item.description}</p></div>`; }).join('') || "Não foi possível gerar o cronograma.";
+      
+      calculateThirteenthSalary();
+      calculateVacation();
+      calculateVA();
+      calculatePLR();
+    }
+    
+    // --- Utility Functions for Export ---
+    function exportToExcel() {
+        const allData = [];
+        const inflation = parseFloat(document.getElementById("inflacao").value) || 0;
+        const grades = ["AF", "BF", "CF", "DF", "EF"];
+        const steps = Array.from({length: 13}, (_, i) => `Step ${i}`);
+        
+        allData.push([`Tabela Salarial - Inflação de ${inflation.toFixed(2)}%`], [], ['Grau', ...steps]);
+        grades.forEach(grade => {
+            if (!tabelaBase[grade]) return;
+            const baseValues = tabelaBase[grade];
+            const updatedValues = baseValues.map(v => v * (1 + inflation / 100));
+            allData.push([`${grade} Base (R$/h)`, ...baseValues.map(v => v.toFixed(2))]);
+            allData.push([`${grade} Atual (R$/h)`, ...updatedValues.map(v => v.toFixed(2))]);
+        });
+        
+        allData.push([], ['Funcionários'], ['Nome', 'Grau', 'Data de Entrada', 'Meses na Empresa', 'Step Atual', 'Salário por Hora (Base)', 'Salário Mensal (Vigente)']);
+        funcionarios.forEach(f => {
+            const mesesNaEmpresa = calculateMonths(f.entryDate);
+            const stepAtual = getEmployeeStepAtDate(f, new Date().toISOString().split('T')[0]);
+            const salarioHoraBase = (tabelaBase[f.grade] && tabelaBase[f.grade][stepAtual]) ? tabelaBase[f.grade][stepAtual] : 0;
+            const salarioMensalBase = salarioHoraBase * horasMensais;
+            const today = new Date();
+            const todayUTC = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+            const inflationCutoffDate = new Date(Date.UTC(today.getFullYear(), 8, 30));
+            let salarioMensalVigente = salarioMensalBase;
+             if (todayUTC > inflationCutoffDate) {
+                salarioMensalVigente *= (1 + (parseFloat(document.getElementById("inflacao").value) || 0) / 100);
+            }
+            allData.push([f.name, f.grade, f.entryDate, mesesNaEmpresa, stepAtual, salarioHoraBase.toFixed(2), salarioMensalVigente.toFixed(2)]);
+        });
+
+        const ws = XLSX.utils.aoa_to_sheet(allData);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "Tabela Salarial");
+        XLSX.writeFile(wb, "tabela-salarial-export.xlsx");
+    }
+
+    function updateData() {
+        updateSalaryTable();
+        updateFirestoreEmployees();
+        customAlert("Dados salvos e atualizados com sucesso!");
+    }
+
+    // --- Event Listeners ---
+    document.addEventListener("DOMContentLoaded", () => {
+        updateSalaryTable();
+        document.getElementById("inflacao").addEventListener("input", updateSalaryTable);
+        document.getElementById("tabelaBase").addEventListener("input", updateSalaryTable);
+        document.getElementById("listaFunc").addEventListener("change", loadSelectedEmployee);
+        document.getElementById("nomeFunc").addEventListener("keypress", (e) => { if (e.key === "Enter") addEmployee(); });
+        
+        const calculationTriggers = ["data13_1", "data13_2", "dataFerias", "diasFerias", "vaBase", "dataPLR1", "valorPLRAnterior", "valorPLRAtual", "inflacaoPLR", "valorAdicionalPLR"];
+        calculationTriggers.forEach(id => {
+            const element = document.getElementById(id);
+            if (element) {
+                element.addEventListener("input", loadSelectedEmployee);
+            }
+        });
+    });
+
+    // Global functions for HTML
+    window.adicionarFuncionario = addEmployee;
+    window.removerFuncionarioSelecionado = removerFuncionarioSelecionado;
+    window.confirmarRemocao = confirmarRemocao;
+    window.fecharConfirmModal = fecharConfirmModal;
+    window.updateData = updateData;
+    window.loadSelectedEmployee = loadSelectedEmployee;
+    window.exportToExcel = exportToExcel;
+    window.closeAlert = closeAlert;
+  </script>
+</body>
+</html>
